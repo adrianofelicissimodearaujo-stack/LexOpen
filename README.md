@@ -1,5 +1,7 @@
 # LexOpen · 0.1.0
 
+[![Testes unitários](https://github.com/adrianofelicissimodearaujo-stack/LexOpen/actions/workflows/tests.yml/badge.svg?branch=main&event=push)](https://github.com/adrianofelicissimodearaujo-stack/LexOpen/actions/workflows/tests.yml)
+
 Ferramentas de linha de comando para quem recebe publicações judiciais brasileiras em texto. Use Python 3.10+ sem instalar dependências. [English guide](#english-guide)
 
 ## Experimente sem conta nem chave
