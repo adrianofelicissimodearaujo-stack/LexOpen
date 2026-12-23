@@ -4,14 +4,17 @@ import json
 import os
 import re
 import sys
+from http.client import HTTPException
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 NUMBER = re.compile(r"(?<!\d)(?:[0-9]{20}|[0-9]{7}-[0-9]{2}\.[0-9]{4}\.[0-9]\.[0-9]{2}\.[0-9]{4})(?!\d)")
 MASKS = [
-    (NUMBER, "[CNJ]"),
-    (re.compile(r"(?<!\d)[0-9]{3}\.?[0-9]{3}\.?[0-9]{3}-?[0-9]{2}(?!\d)"), "[CPF/TELEFONE]"),
+    # Mask the whole address before numeric patterns can split it.
     (re.compile(r"[\w.+-]+@[\w.-]+\.\w+"), "[EMAIL]"),
-    (re.compile(r"(?:\+55\s*)?\(?[0-9]{2}\)?\s*9?[0-9]{4}[- ]?[0-9]{4}(?!\d)"), "[TELEFONE]"),
+    (NUMBER, "[CNJ]"),
+    (re.compile(r"\+55[ \t]*\(?[0-9]{2}\)?[ \t]*9?[0-9]{4}[- ]?[0-9]{4}(?!\d)"), "[TELEFONE]"),
+    (re.compile(r"(?<!\d)[0-9]{3}\.?[0-9]{3}\.?[0-9]{3}-?[0-9]{2}(?!\d)"), "[CPF/TELEFONE]"),
+    (re.compile(r"(?<!\d)\(?[0-9]{2}\)?[ \t]*9?[0-9]{4}[- ]?[0-9]{4}(?!\d)"), "[TELEFONE]"),
 ]
 
 
@@ -60,16 +63,64 @@ def post(url, auth, payload):
         return json.load(response)
 
 
+DATAJUD_INCOMPLETE = (
+    "Consulta incompleta no DataJud. Não conclua ausência de movimentos. "
+    "Confira o portal do TJBA."
+)
+
+
 def datajud(value, send=post):
     digits = normalize(value)
     if digits[13:16] != "805":
         raise ValueError("Consulta disponível apenas para o TJBA")
-    result = send("https://api-publica.datajud.cnj.jus.br/api_publica_tjba/_search",
-                  "APIKey " + os.environ["DATAJUD_KEY"],
-                  {"query": {"match": {"numeroProcesso": digits}},
-                   "_source": ["numeroProcesso", "movimentos"]})
-    return [hit["_source"].get("movimentos", []) for hit in result["hits"]["hits"]
-            if hit["_source"].get("numeroProcesso") == digits]
+    try:
+        result = send("https://api-publica.datajud.cnj.jus.br/api_publica_tjba/_search",
+                      "APIKey " + os.environ["DATAJUD_KEY"],
+                      {"query": {"match": {"numeroProcesso": digits}},
+                       "_source": ["numeroProcesso", "movimentos"]})
+    except (OSError, HTTPException, ValueError):
+        raise ValueError(DATAJUD_INCOMPLETE) from None
+    return _datajud_movements(result, digits)
+
+
+def _complete_hits(result):
+    """Require a successful search and a full page before consuming any hit."""
+    if (not isinstance(result, dict) or "error" in result
+            or result.get("timed_out") is not False
+            or result.get("terminated_early", False) is not False):
+        raise ValueError(DATAJUD_INCOMPLETE)
+    shards = result.get("_shards")
+    if (not isinstance(shards, dict)
+            or any(type(shards.get(k)) is not int for k in ("total", "successful", "failed"))
+            or shards["total"] < 1 or shards["successful"] != shards["total"]
+            or shards["failed"] != 0):
+        raise ValueError(DATAJUD_INCOMPLETE)
+    hits = result.get("hits")
+    if not isinstance(hits, dict) or not isinstance(hits.get("hits"), list):
+        raise ValueError(DATAJUD_INCOMPLETE)
+    total = hits.get("total")
+    if isinstance(total, dict) and total.get("relation") == "eq":
+        total = total.get("value")
+    if type(total) is not int or total != len(hits["hits"]):
+        raise ValueError(DATAJUD_INCOMPLETE)
+    return hits["hits"]
+
+
+def _datajud_movements(result, digits):
+    matches = []
+    for hit in _complete_hits(result):
+        source = hit.get("_source") if isinstance(hit, dict) else None
+        if not isinstance(source, dict) or not isinstance(source.get("numeroProcesso"), str):
+            raise ValueError(DATAJUD_INCOMPLETE)
+        if not source["numeroProcesso"].strip():
+            raise ValueError(DATAJUD_INCOMPLETE)
+        if source["numeroProcesso"] != digits:
+            continue
+        movements = source.get("movimentos")
+        if not isinstance(movements, list):
+            raise ValueError(DATAJUD_INCOMPLETE)
+        matches.append(movements)
+    return matches
 
 
 def test_ideas(send=post):
@@ -105,6 +156,8 @@ def main():
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, str(exc) + "\n" if type(exc) is ValueError else
                     "Verifique as variáveis de ambiente, a rede e a resposta da API.\n")
+    if args.command == "tjba" and not any(result):
+        print("Resultado inconclusivo. Confira o portal do TJBA.", file=sys.stderr)
     print(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=2))
 
 
